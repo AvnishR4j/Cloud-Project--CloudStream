@@ -1,0 +1,903 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  CloudStream - serverless assignment submission platform with tamper-evident receipts.
+  UCS531 Cloud Computing, Thapar Institute. Team Upstream.
+
+Parameters:
+  AppUrl:
+    Type: String
+    Default: ""
+    Description: Public URL of the web app (used in receipt links). Leave empty to use the CloudFront URL.
+  SenderEmail:
+    Type: String
+    Default: ""
+    Description: SES-verified address for receipts and reminders. Leave empty to skip email.
+  ObjectLockDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: Days each archived submission is write-protected (Object Lock, Governance mode).
+
+  AiProvider:
+    Type: String
+    Default: bedrock
+    AllowedValues: [bedrock, gemini, "off"]
+    Description: Which AI service drafts feedback and finds similar work. "off" skips AI; submissions still work.
+  BedrockModelId:
+    Type: String
+    Default: apac.amazon.nova-lite-v1:0
+    Description: Bedrock model or inference profile for feedback drafts (enable model access in the console first).
+  BedrockEmbedModelId:
+    Type: String
+    Default: amazon.titan-embed-text-v2:0
+  SimilarityFlagThreshold:
+    Type: String
+    Default: "0.93"
+    Description: Cosine similarity at or above which two submissions are flagged as likely copied.
+  SimilarityReviewThreshold:
+    Type: String
+    Default: "0.88"
+    Description: Cosine similarity at or above which a pair is listed as worth a look.
+  TelegramBotUsername:
+    Type: String
+    Default: ""
+    Description: Bot username without @ (from BotFather). Leave empty to hide Telegram features.
+
+Conditions:
+  HasAppUrl: !Not [!Equals [!Ref AppUrl, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures: [arm64]
+    Timeout: 15
+    MemorySize: 512
+    Tracing: Active
+    Layers: [!Ref SharedLayer]
+    Environment:
+      Variables:
+        USERS_TABLE: !Ref UsersTable
+        CLASSES_TABLE: !Ref ClassesTable
+        MEMBERS_TABLE: !Ref MembersTable
+        ASSIGNMENTS_TABLE: !Ref AssignmentsTable
+        SUBMISSIONS_TABLE: !Ref SubmissionsTable
+        LEDGER_TABLE: !Ref LedgerTable
+        INSIGHTS_TABLE: !Ref InsightsTable
+        INCOMING_BUCKET: !Ref IncomingBucket
+        ARCHIVE_BUCKET: !Ref ArchiveBucket
+        ARTIFACTS_BUCKET: !Ref ArtifactsBucket
+        SENDER_EMAIL: !Ref SenderEmail
+        APP_URL: !If [HasAppUrl, !Ref AppUrl, !Sub "https://${SiteDistribution.DomainName}"]
+        AI_PROVIDER: !Ref AiProvider
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+        BEDROCK_EMBED_MODEL_ID: !Ref BedrockEmbedModelId
+        GEMINI_KEY_PARAM: /cloudstream/gemini-api-key
+        SIM_FLAG_THRESHOLD: !Ref SimilarityFlagThreshold
+        SIM_REVIEW_THRESHOLD: !Ref SimilarityReviewThreshold
+        TELEGRAM_BOT_USERNAME: !Ref TelegramBotUsername
+        TELEGRAM_TOKEN_PARAM: /cloudstream/telegram-bot-token
+        TELEGRAM_SECRET_PARAM: /cloudstream/telegram-webhook-secret
+
+Resources:
+  # ------------------------------------------------------------------ shared code
+  SharedLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "${AWS::StackName}-shared"
+      ContentUri: backend/layer/
+      CompatibleRuntimes: [python3.13]
+      CompatibleArchitectures: [arm64]
+
+  # ------------------------------------------------------------------ auth
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-users"
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      Schema:
+        - Name: name
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireUppercase: false
+          RequireSymbols: false
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      LambdaConfig:
+        PostConfirmation: !GetAtt PostConfirmationFn.Arn
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: web
+      GenerateSecret: false
+      PreventUserExistenceErrors: ENABLED
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      IdTokenValidity: 60
+      AccessTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        IdToken: minutes
+        AccessToken: minutes
+        RefreshToken: days
+
+  TeacherGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref UserPool
+      GroupName: teacher
+      Description: Teachers create classes and assignments and grade work
+
+  StudentGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref UserPool
+      GroupName: student
+      Description: Every self sign-up joins this group
+
+  PostConfirmationFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/users/
+      Handler: cognito.handler
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref UsersTable}
+        - Statement:
+            - Effect: Allow
+              Action: cognito-idp:AdminAddUserToGroup
+              Resource: !Sub "arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*"
+
+  PostConfirmationPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref PostConfirmationFn
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt UserPool.Arn
+
+  # ------------------------------------------------------------------ API
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 100
+        ThrottlingRateLimit: 50
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowHeaders: [authorization, content-type]
+        AllowMethods: [GET, POST, PUT, PATCH, OPTIONS]
+        ExposeHeaders: [content-disposition]
+        MaxAge: 600
+      Auth:
+        DefaultAuthorizer: CognitoJwt
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"
+              audience: [!Ref UserPoolClient]
+
+  UsersFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/users/
+      Handler: app.handler
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref UsersTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref ClassesTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref MembersTable}
+      Events:
+        Me: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: /me}}
+        CreateClass: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST, Path: /classes}}
+        JoinClass: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST, Path: /classes/join}}
+        Members: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: "/classes/{classId}/members"}}
+
+  AssignmentsFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/assignments/
+      Handler: app.handler
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref AssignmentsTable}
+        - DynamoDBReadPolicy: {TableName: !Ref ClassesTable}
+        - DynamoDBReadPolicy: {TableName: !Ref MembersTable}
+        - DynamoDBReadPolicy: {TableName: !Ref SubmissionsTable}
+      Events:
+        List: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: "/classes/{classId}/assignments"}}
+        Create: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST, Path: "/classes/{classId}/assignments"}}
+        Get: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: "/assignments/{assignmentId}"}}
+        Update: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: PATCH, Path: "/assignments/{assignmentId}"}}
+
+  SubmissionsFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/submissions/
+      Handler: app.handler
+      Policies:
+        - DynamoDBReadPolicy: {TableName: !Ref AssignmentsTable}
+        - DynamoDBReadPolicy: {TableName: !Ref ClassesTable}
+        - DynamoDBReadPolicy: {TableName: !Ref MembersTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref SubmissionsTable}
+        - Statement:
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub "${IncomingBucket.Arn}/submissions/*"
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub "${ArchiveBucket.Arn}/submissions/*"
+      Events:
+        UploadUrl: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST, Path: "/assignments/{assignmentId}/upload-url"}}
+        Mine: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: "/assignments/{assignmentId}/my-submissions"}}
+        Roster: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: "/assignments/{assignmentId}/submissions"}}
+        File: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: "/submissions/{assignmentId}/{studentId}/{version}/file"}}
+
+  GradingFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/grading/
+      Handler: app.handler
+      Timeout: 29
+      MemorySize: 1024
+      EphemeralStorage: {Size: 2048}
+      Policies:
+        - DynamoDBReadPolicy: {TableName: !Ref AssignmentsTable}
+        - DynamoDBReadPolicy: {TableName: !Ref ClassesTable}
+        - DynamoDBReadPolicy: {TableName: !Ref MembersTable}
+        - DynamoDBReadPolicy: {TableName: !Ref LedgerTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref SubmissionsTable}
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub "${ArtifactsBucket.Arn}/emb/*"
+            - Effect: Allow
+              Action: [s3:GetObject, s3:PutObject]
+              Resource: !Sub "${ArtifactsBucket.Arn}/exports/*"
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub "${ArchiveBucket.Arn}/*"
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !GetAtt ArtifactsBucket.Arn
+      Events:
+        Grade: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: PUT, Path: "/submissions/{assignmentId}/{studentId}/grade"}}
+        Export: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: "/assignments/{assignmentId}/export.csv"}}
+        ExportZip: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST, Path: "/assignments/{assignmentId}/export.zip"}}
+        Integrity: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: "/assignments/{assignmentId}/integrity"}}
+
+  InsightsFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/insights/
+      Handler: app.handler
+      Timeout: 60
+      Policies:
+        - DynamoDBReadPolicy: {TableName: !Ref AssignmentsTable}
+        - DynamoDBReadPolicy: {TableName: !Ref ClassesTable}
+        - DynamoDBReadPolicy: {TableName: !Ref MembersTable}
+        - DynamoDBReadPolicy: {TableName: !Ref SubmissionsTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref InsightsTable}
+        - Statement:
+            - Effect: Allow
+              Action: [bedrock:InvokeModel, bedrock:Converse]
+              Resource: "*"
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cloudstream/*"
+      Events:
+        Get: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: "/assignments/{assignmentId}/insights"}}
+        Generate: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST, Path: "/assignments/{assignmentId}/insights"}}
+
+  TelegramFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/telegram/
+      Handler: app.handler
+      Timeout: 30
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref UsersTable}
+        - DynamoDBReadPolicy: {TableName: !Ref MembersTable}
+        - DynamoDBReadPolicy: {TableName: !Ref AssignmentsTable}
+        - DynamoDBReadPolicy: {TableName: !Ref ClassesTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref SubmissionsTable}
+        - Statement:
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub "${IncomingBucket.Arn}/submissions/*"
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cloudstream/*"
+      Events:
+        Link: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST, Path: /telegram/link}}
+        Unlink: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST, Path: /telegram/unlink}}
+        Webhook:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /telegram/webhook
+            Auth: {Authorizer: NONE}
+
+  RemindersFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/reminders/
+      Handler: app.handler
+      Timeout: 120
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref AssignmentsTable}
+        - DynamoDBReadPolicy: {TableName: !Ref ClassesTable}
+        - DynamoDBReadPolicy: {TableName: !Ref MembersTable}
+        - DynamoDBReadPolicy: {TableName: !Ref UsersTable}
+        - DynamoDBReadPolicy: {TableName: !Ref SubmissionsTable}
+        - Statement:
+            - Effect: Allow
+              Action: [ses:SendEmail, ses:SendRawEmail]
+              Resource: "*"
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cloudstream/*"
+      Events:
+        RemindNow: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST, Path: "/assignments/{assignmentId}/remind"}}
+        Hourly:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(1 hour)
+            Description: Deadline reminders 24 h and 1 h before each assignment is due
+
+  PublicFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/public/
+      Handler: app.handler
+      Policies:
+        - DynamoDBReadPolicy: {TableName: !Ref LedgerTable}
+        - DynamoDBReadPolicy: {TableName: !Ref AssignmentsTable}
+        - DynamoDBReadPolicy: {TableName: !Ref ClassesTable}
+        - DynamoDBReadPolicy: {TableName: !Ref MembersTable}
+        - DynamoDBReadPolicy: {TableName: !Ref UsersTable}
+      Events:
+        Calendar:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: "/calendar/{token}"
+            Auth: {Authorizer: NONE}
+        Verify:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: "/verify/{receiptId}"
+            Auth: {Authorizer: NONE}
+
+  # ------------------------------------------------------------------ storage
+  IncomingBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: PipelineQueuePolicy
+    Properties:
+      BucketName: !Sub "cloudstream-incoming-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: ["*"]
+            AllowedMethods: [POST]
+            AllowedHeaders: ["*"]
+            MaxAge: 600
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-incoming
+            Status: Enabled
+            ExpirationInDays: 3
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: s3:ObjectCreated:*
+            Queue: !GetAtt PipelineQueue.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - {Name: prefix, Value: submissions/}
+                  - {Name: suffix, Value: .pdf}
+
+  ArchiveBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "cloudstream-archive-${AWS::AccountId}-${AWS::Region}"
+      ObjectLockEnabled: true
+      ObjectLockConfiguration:
+        ObjectLockEnabled: Enabled
+        Rule:
+          DefaultRetention:
+            Mode: GOVERNANCE
+            Days: !Ref ObjectLockDays
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: ["*"]
+            AllowedMethods: [GET]
+            AllowedHeaders: ["*"]
+            MaxAge: 600
+
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "cloudstream-artifacts-${AWS::AccountId}-${AWS::Region}"
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireZipExports
+            Status: Enabled
+            Prefix: exports/
+            ExpirationInDays: 1
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: userId, AttributeType: S}
+        - {AttributeName: telegramChatId, AttributeType: S}
+        - {AttributeName: calendarToken, AttributeType: S}
+      KeySchema:
+        - {AttributeName: userId, KeyType: HASH}
+      GlobalSecondaryIndexes:
+        - IndexName: byTelegramChat
+          KeySchema: [{AttributeName: telegramChatId, KeyType: HASH}]
+          Projection: {ProjectionType: ALL}
+        - IndexName: byCalendarToken
+          KeySchema: [{AttributeName: calendarToken, KeyType: HASH}]
+          Projection: {ProjectionType: ALL}
+
+  ClassesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: classId, AttributeType: S}
+        - {AttributeName: joinCode, AttributeType: S}
+      KeySchema:
+        - {AttributeName: classId, KeyType: HASH}
+      GlobalSecondaryIndexes:
+        - IndexName: byJoinCode
+          KeySchema: [{AttributeName: joinCode, KeyType: HASH}]
+          Projection: {ProjectionType: KEYS_ONLY}
+
+  MembersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: classId, AttributeType: S}
+        - {AttributeName: userId, AttributeType: S}
+      KeySchema:
+        - {AttributeName: classId, KeyType: HASH}
+        - {AttributeName: userId, KeyType: RANGE}
+      GlobalSecondaryIndexes:
+        - IndexName: byUser
+          KeySchema:
+            - {AttributeName: userId, KeyType: HASH}
+            - {AttributeName: classId, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+
+  AssignmentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: classId, AttributeType: S}
+        - {AttributeName: assignmentId, AttributeType: S}
+      KeySchema:
+        - {AttributeName: classId, KeyType: HASH}
+        - {AttributeName: assignmentId, KeyType: RANGE}
+      GlobalSecondaryIndexes:
+        - IndexName: byId
+          KeySchema: [{AttributeName: assignmentId, KeyType: HASH}]
+          Projection: {ProjectionType: KEYS_ONLY}
+
+  SubmissionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+      AttributeDefinitions:
+        - {AttributeName: assignmentId, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+        - {AttributeName: studentId, AttributeType: S}
+        - {AttributeName: receivedAt, AttributeType: S}
+      KeySchema:
+        - {AttributeName: assignmentId, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      GlobalSecondaryIndexes:
+        - IndexName: byStudent
+          KeySchema:
+            - {AttributeName: studentId, KeyType: HASH}
+            - {AttributeName: receivedAt, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+
+  LedgerTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+      AttributeDefinitions:
+        - {AttributeName: classId, AttributeType: S}
+        - {AttributeName: seq, AttributeType: N}
+        - {AttributeName: receiptId, AttributeType: S}
+      KeySchema:
+        - {AttributeName: classId, KeyType: HASH}
+        - {AttributeName: seq, KeyType: RANGE}
+      GlobalSecondaryIndexes:
+        - IndexName: byReceipt
+          KeySchema: [{AttributeName: receiptId, KeyType: HASH}]
+          Projection: {ProjectionType: KEYS_ONLY}
+
+  InsightsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: assignmentId, AttributeType: S}
+        - {AttributeName: generatedAt, AttributeType: S}
+      KeySchema:
+        - {AttributeName: assignmentId, KeyType: HASH}
+        - {AttributeName: generatedAt, KeyType: RANGE}
+
+  # ------------------------------------------------------------------ pipeline
+  PipelineDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+
+  PipelineQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 120
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt PipelineDLQ.Arn
+        maxReceiveCount: 3
+
+  PipelineQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref PipelineQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: s3.amazonaws.com}
+            Action: sqs:SendMessage
+            Resource: !GetAtt PipelineQueue.Arn
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:s3:::cloudstream-incoming-${AWS::AccountId}-${AWS::Region}"
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  PipelineDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A submission failed to start processing three times
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt PipelineDLQ.QueueName}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  SubmissionPipeline:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Type: STANDARD
+      DefinitionUri: statemachine/pipeline.asl.json
+      DefinitionSubstitutions:
+        ValidateFnArn: !GetAtt ValidateFn.Arn
+        HashExtractFnArn: !GetAtt HashExtractFn.Arn
+        LedgerFnArn: !GetAtt LedgerFn.Arn
+        ReceiptFnArn: !GetAtt ReceiptFn.Arn
+        AiReviewFnArn: !GetAtt AiReviewFn.Arn
+        SimilarityFnArn: !GetAtt SimilarityFn.Arn
+        FinalizeFnArn: !GetAtt FinalizeFn.Arn
+        RejectFnArn: !GetAtt RejectFn.Arn
+      Policies:
+        - LambdaInvokePolicy: {FunctionName: !Ref ValidateFn}
+        - LambdaInvokePolicy: {FunctionName: !Ref HashExtractFn}
+        - LambdaInvokePolicy: {FunctionName: !Ref LedgerFn}
+        - LambdaInvokePolicy: {FunctionName: !Ref ReceiptFn}
+        - LambdaInvokePolicy: {FunctionName: !Ref AiReviewFn}
+        - LambdaInvokePolicy: {FunctionName: !Ref SimilarityFn}
+        - LambdaInvokePolicy: {FunctionName: !Ref FinalizeFn}
+        - LambdaInvokePolicy: {FunctionName: !Ref RejectFn}
+
+  StartPipelineFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/pipeline/
+      Handler: app.start
+      Timeout: 60
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref SubmissionPipeline
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref SubmissionsTable}
+        - StepFunctionsExecutionPolicy: {StateMachineName: !GetAtt SubmissionPipeline.Name}
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub "arn:${AWS::Partition}:s3:::cloudstream-incoming-${AWS::AccountId}-${AWS::Region}/submissions/*"
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt PipelineQueue.Arn
+            BatchSize: 10
+            MaximumBatchingWindowInSeconds: 1
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+  ValidateFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/pipeline/
+      Handler: app.validate
+      Timeout: 30
+      MemorySize: 1024
+      Policies:
+        - DynamoDBReadPolicy: {TableName: !Ref AssignmentsTable}
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub "arn:${AWS::Partition}:s3:::cloudstream-incoming-${AWS::AccountId}-${AWS::Region}/submissions/*"
+
+  HashExtractFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/pipeline/
+      Handler: app.hash_extract
+      Timeout: 60
+      MemorySize: 1024
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref SubmissionsTable}
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub "arn:${AWS::Partition}:s3:::cloudstream-incoming-${AWS::AccountId}-${AWS::Region}/submissions/*"
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource:
+                - !Sub "${ArchiveBucket.Arn}/submissions/*"
+                - !Sub "${ArtifactsBucket.Arn}/text/*"
+
+  LedgerFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/pipeline/
+      Handler: app.record_ledger
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref LedgerTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref SubmissionsTable}
+
+  ReceiptFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/pipeline/
+      Handler: app.send_receipt
+      Policies:
+        - DynamoDBReadPolicy: {TableName: !Ref MembersTable}
+        - DynamoDBReadPolicy: {TableName: !Ref AssignmentsTable}
+        - DynamoDBReadPolicy: {TableName: !Ref UsersTable}
+        - Statement:
+            - Effect: Allow
+              Action: [ses:SendEmail, ses:SendRawEmail]
+              Resource: "*"
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cloudstream/*"
+
+  AiReviewFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/pipeline/
+      Handler: app.ai_review
+      Timeout: 90
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref SubmissionsTable}
+        - DynamoDBReadPolicy: {TableName: !Ref AssignmentsTable}
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub "${ArtifactsBucket.Arn}/text/*"
+            - Effect: Allow
+              Action: [bedrock:InvokeModel, bedrock:Converse]
+              Resource: "*"
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cloudstream/*"
+
+  SimilarityFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/pipeline/
+      Handler: app.similarity
+      Timeout: 60
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref SubmissionsTable}
+        - DynamoDBReadPolicy: {TableName: !Ref MembersTable}
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource:
+                - !Sub "${ArtifactsBucket.Arn}/text/*"
+                - !Sub "${ArtifactsBucket.Arn}/emb/*"
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub "${ArtifactsBucket.Arn}/emb/*"
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !GetAtt ArtifactsBucket.Arn
+            - Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource: "*"
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cloudstream/*"
+
+  FinalizeFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/pipeline/
+      Handler: app.finalize
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref SubmissionsTable}
+
+  RejectFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/pipeline/
+      Handler: app.reject
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref SubmissionsTable}
+        - DynamoDBReadPolicy: {TableName: !Ref UsersTable}
+        - Statement:
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cloudstream/*"
+
+  OpsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${AWS::StackName}-operations"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"title":"API requests and latency","region":"${AWS::Region}","stat":"Sum","period":60,
+              "metrics":[["AWS/ApiGateway","Count","ApiId","${HttpApi}"],["AWS/ApiGateway","Latency","ApiId","${HttpApi}",{"stat":"p95","yAxis":"right","label":"p95 latency (ms)"}],["AWS/ApiGateway","5xx","ApiId","${HttpApi}"]]}},
+            {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"title":"Pipeline runs","region":"${AWS::Region}","stat":"Sum","period":60,
+              "metrics":[["AWS/States","ExecutionsStarted","StateMachineArn","${SubmissionPipeline}"],["AWS/States","ExecutionsSucceeded","StateMachineArn","${SubmissionPipeline}"],["AWS/States","ExecutionsFailed","StateMachineArn","${SubmissionPipeline}"]]}},
+            {"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"title":"Queue depth (deadline surge buffer)","region":"${AWS::Region}","stat":"Maximum","period":60,
+              "metrics":[["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${PipelineQueue.QueueName}"],["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${PipelineDLQ.QueueName}",{"label":"Dead-letter queue"}]]}},
+            {"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{"title":"Lambda concurrency and errors","region":"${AWS::Region}","period":60,
+              "metrics":[["AWS/Lambda","ConcurrentExecutions",{"stat":"Maximum"}],["AWS/Lambda","Errors","FunctionName","${HashExtractFn}",{"stat":"Sum"}],["AWS/Lambda","Errors","FunctionName","${AiReviewFn}",{"stat":"Sum"}],["AWS/Lambda","Throttles",{"stat":"Sum"}]]}},
+            {"type":"metric","x":0,"y":12,"width":12,"height":6,"properties":{"title":"Step durations (ms, p95)","region":"${AWS::Region}","stat":"p95","period":60,
+              "metrics":[["AWS/Lambda","Duration","FunctionName","${ValidateFn}"],["AWS/Lambda","Duration","FunctionName","${HashExtractFn}"],["AWS/Lambda","Duration","FunctionName","${LedgerFn}"],["AWS/Lambda","Duration","FunctionName","${AiReviewFn}"],["AWS/Lambda","Duration","FunctionName","${SimilarityFn}"]]}},
+            {"type":"metric","x":12,"y":12,"width":12,"height":6,"properties":{"title":"DynamoDB throttles","region":"${AWS::Region}","stat":"Sum","period":60,
+              "metrics":[["AWS/DynamoDB","ThrottledRequests","TableName","${SubmissionsTable}"],["AWS/DynamoDB","ThrottledRequests","TableName","${LedgerTable}"]]}}
+          ]
+        }
+
+  # ------------------------------------------------------------------ web hosting
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "cloudstream-site-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  SiteOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-site-oac"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  SiteDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: CloudStream web app
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        PriceClass: PriceClass_200
+        Origins:
+          - Id: site
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt SiteOAC.Id
+            S3OriginConfig: {OriginAccessIdentity: ""}
+        DefaultCacheBehavior:
+          TargetOriginId: site
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # Managed-CachingOptimized
+        CustomErrorResponses:
+          - {ErrorCode: 403, ResponseCode: 200, ResponsePagePath: /index.html, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 404, ResponseCode: 200, ResponsePagePath: /index.html, ErrorCachingMinTTL: 0}
+
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudfront.amazonaws.com}
+            Action: s3:GetObject
+            Resource: !Sub "${SiteBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${SiteDistribution}"
+
+Outputs:
+  ApiUrl:
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  Region:
+    Value: !Ref AWS::Region
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  SiteUrl:
+    Value: !Sub "https://${SiteDistribution.DomainName}"
+  SiteBucketName:
+    Value: !Ref SiteBucket
+  DistributionId:
+    Value: !Ref SiteDistribution
+  IncomingBucketName:
+    Value: !Ref IncomingBucket
+  ArchiveBucketName:
+    Value: !Ref ArchiveBucket
+  StateMachineArn:
+    Value: !Ref SubmissionPipeline
+  PipelineDLQUrl:
+    Value: !Ref PipelineDLQ
+  TelegramWebhookUrl:
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/telegram/webhook"
+  DashboardUrl:
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/${AWS::StackName}-operations"

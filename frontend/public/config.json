@@ -1,0 +1,7 @@
+{
+  "mock": true,
+  "apiUrl": "",
+  "region": "ap-south-1",
+  "userPoolId": "",
+  "userPoolClientId": ""
+}

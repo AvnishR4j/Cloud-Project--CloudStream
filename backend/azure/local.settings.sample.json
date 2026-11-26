@@ -1,0 +1,13 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "FUNCTIONS_WORKER_RUNTIME": "python",
+    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
+    "STORAGE_CONNECTION": "UseDevelopmentStorage=true",
+    "CLOUD_PROVIDER": "azure",
+    "COSMOS_CONNECTION_STRING": "<from the Cosmos DB emulator or account>",
+    "JWT_SECRET": "<at least 32 random characters>",
+    "TEACHER_EMAILS": "teacher@example.com",
+    "AI_PROVIDER": "off"
+  }
+}

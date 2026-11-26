@@ -1,0 +1,84 @@
+%PDF-1.3
+%“Œ‹ž ReportLab Generated PDF document (opensource)
+1 0 obj
+<<
+/F1 2 0 R
+>>
+endobj
+2 0 obj
+<<
+/BaseFont /Helvetica /Encoding /WinAnsiEncoding /Name /F1 /Subtype /Type1 /Type /Font
+>>
+endobj
+3 0 obj
+<<
+/Contents 7 0 R /MediaBox [ 0 0 595.2756 841.8898 ] /Parent 6 0 R /Resources <<
+/Font 1 0 R /ProcSet [ /PDF /Text /ImageB /ImageC /ImageI ]
+>> /Rotate 0 /Trans <<
+
+>> 
+  /Type /Page
+>>
+endobj
+4 0 obj
+<<
+/PageMode /UseNone /Pages 6 0 R /Type /Catalog
+>>
+endobj
+5 0 obj
+<<
+/Author (anonymous) /CreationDate (D:20261123073517+00'00') /Creator (anonymous) /Keywords () /ModDate (D:20261123073517+00'00') /Producer (ReportLab PDF Library - \(opensource\)) 
+  /Subject (unspecified) /Title (untitled) /Trapped /False
+>>
+endobj
+6 0 obj
+<<
+/Count 1 /Kids [ 3 0 R ] /Type /Pages
+>>
+endobj
+7 0 obj
+<<
+/Length 1235
+>>
+stream
+1 0 0 1 0 0 cm  BT /F1 12 Tf 14.4 TL ET
+BT 1 0 0 1 60 800 Tm (Lab 7: Serverless functions - Avnish Raj \(1024170125\)) Tj T* ET
+BT 1 0 0 1 60 782 Tm  T* ET
+BT 1 0 0 1 60 764 Tm (Q1. Deployed endpoint) Tj T* ET
+BT 1 0 0 1 60 746 Tm (The function is live at https://abc123.execute-api.ap-south-1.amazonaws.com/hello and returns JSON.) Tj T* ET
+BT 1 0 0 1 60 728 Tm  T* ET
+BT 1 0 0 1 60 710 Tm (Q2. Cold starts) Tj T* ET
+BT 1 0 0 1 60 692 Tm (A cold start happens when Lambda must create a new execution environment: download the code,) Tj T* ET
+BT 1 0 0 1 60 674 Tm (start the runtime and run the init code. In our test the first request took 420 ms and warm) Tj T* ET
+BT 1 0 0 1 60 656 Tm (requests took 35 ms. Provisioned concurrency keeps environments warm for latency-critical paths.) Tj T* ET
+BT 1 0 0 1 60 638 Tm  T* ET
+BT 1 0 0 1 60 620 Tm (Q3. Lambda vs EC2 for a spiky workload) Tj T* ET
+BT 1 0 0 1 60 602 Tm (1 million requests of 200 ms at 512 MB cost about USD 1.87 on Lambda. A t3.small running all) Tj T* ET
+BT 1 0 0 1 60 584 Tm (month costs about USD 15 even when idle. Lambda also scales out automatically during spikes,) Tj T* ET
+BT 1 0 0 1 60 566 Tm (while EC2 needs an Auto Scaling group and warm-up time.) Tj T* ET
+ 
+endstream
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000061 00000 n 
+0000000092 00000 n 
+0000000199 00000 n 
+0000000402 00000 n 
+0000000470 00000 n 
+0000000731 00000 n 
+0000000790 00000 n 
+trailer
+<<
+/ID 
+[<fc7ef8ed91ca72a6e6c2ba43580009fb><fc7ef8ed91ca72a6e6c2ba43580009fb>]
+% ReportLab generated PDF document -- digest (opensource)
+
+/Info 5 0 R
+/Root 4 0 R
+/Size 8
+>>
+startxref
+2076
+%%EOF

@@ -1,0 +1,37 @@
+name: Deploy
+# Deploys the backend (SAM) and the web app on every push to main.
+# One-time setup: create an IAM role that trusts GitHub's OIDC provider for this repo and save its ARN
+# as the repository secret AWS_DEPLOY_ROLE_ARN. No long-lived AWS keys are stored in GitHub.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency: deploy
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: ap-south-1
+      STACK: cloudstream
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: aws-actions/setup-sam@v2
+        with: { use-installer: true }
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: pip install boto3
+      - run: sam build --use-container=false
+      - run: sam deploy --no-confirm-changeset --no-fail-on-empty-changeset --stack-name "$STACK"
+      - run: scripts/deploy_frontend.sh "$STACK"

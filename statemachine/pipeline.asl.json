@@ -1,0 +1,219 @@
+{
+  "Comment": "CloudStream submission pipeline: validate, hash and archive, record in the ledger, then receipt, AI review and similarity in parallel. AI never blocks a submission.",
+  "StartAt": "Validate",
+  "States": {
+    "Validate": {
+      "Type": "Task",
+      "Resource": "${ValidateFnArn}",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "Reject"
+        }
+      ],
+      "Next": "HashAndArchive"
+    },
+    "HashAndArchive": {
+      "Type": "Task",
+      "Resource": "${HashExtractFnArn}",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "Reject"
+        }
+      ],
+      "Next": "RecordInLedger"
+    },
+    "RecordInLedger": {
+      "Type": "Task",
+      "Resource": "${LedgerFnArn}",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 5,
+          "BackoffRate": 2
+        }
+      ],
+      "Next": "AfterRecording"
+    },
+    "AfterRecording": {
+      "Type": "Parallel",
+      "ResultPath": "$.branches",
+      "Branches": [
+        {
+          "StartAt": "SendReceipt",
+          "States": {
+            "SendReceipt": {
+              "Type": "Task",
+              "Resource": "${ReceiptFnArn}",
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "ResultPath": "$.error",
+                  "Next": "SendReceiptSkipped"
+                }
+              ],
+              "End": true
+            },
+            "SendReceiptSkipped": {
+              "Type": "Pass",
+              "Result": {
+                "email": "failed"
+              },
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "AiReview",
+          "States": {
+            "AiReview": {
+              "Type": "Task",
+              "Resource": "${AiReviewFnArn}",
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "ResultPath": "$.error",
+                  "Next": "AiReviewSkipped"
+                }
+              ],
+              "End": true
+            },
+            "AiReviewSkipped": {
+              "Type": "Pass",
+              "Result": {
+                "ai": "unavailable"
+              },
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "Similarity",
+          "States": {
+            "Similarity": {
+              "Type": "Task",
+              "Resource": "${SimilarityFnArn}",
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "ResultPath": "$.error",
+                  "Next": "SimilaritySkipped"
+                }
+              ],
+              "End": true
+            },
+            "SimilaritySkipped": {
+              "Type": "Pass",
+              "Result": {
+                "similarity": "unavailable"
+              },
+              "End": true
+            }
+          }
+        }
+      ],
+      "Next": "Finalize"
+    },
+    "Finalize": {
+      "Type": "Task",
+      "Resource": "${FinalizeFnArn}",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "End": true
+    },
+    "Reject": {
+      "Type": "Task",
+      "Resource": "${RejectFnArn}",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Next": "Rejected"
+    },
+    "Rejected": {
+      "Type": "Succeed"
+    }
+  }
+}
