@@ -14,7 +14,8 @@ A serverless portal where students submit PDFs on the web or from Telegram, ever
 **[Live app](https://cloudstreamrqypgl.z12.web.core.windows.net)** · **[Demo mode (no login)](https://cloudstreamrqypgl.z12.web.core.windows.net/?mock=1)** · **[Telegram bot](https://t.me/claudstream_bot)**
 
 *UCS531 Cloud Computing · Thapar Institute of Engineering and Technology · Team Upstream*
-*Avnish Raj (1024170125) · [Member 2] · [Member 3]*
+*Laishram Amarjit (1024170129) · Avnish Raj (1024170125) · Deepanjan Baral (1024170053)*
+*Submitted to Ishani Rana*
 
 </div>
 
